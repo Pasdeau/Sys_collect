@@ -1,0 +1,107 @@
+&zephyr_udc0 {
+	status = "okay";
+};
+
+&uart0 {
+	current-speed = <1000000>;
+	status = "okay";
+};
+
+/ {
+	aliases {
+        ledext0 = &ext_0;
+        ledext1 = &ext_1;
+        ledext2 = &ext_2;
+        ledext3 = &ext_3;
+	};
+};
+
+/ {
+	leds {
+		compatible = "gpio-leds";
+
+		ext_0: lambda_660 {
+            gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+        };
+
+        ext_1: lambda_735 {
+            gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+        };
+
+        ext_2: lambda_810 {
+            gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+        };
+
+        ext_3: lambda_940 {
+            gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+        };
+	};
+};
+
+&pinctrl {
+    spi_master_default: spi_master_default {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK,  1, 8)>,
+                    <NRF_PSEL(SPIM_MOSI, 1, 9)>,
+                    <NRF_PSEL(SPIM_MISO, 1, 7)>;
+        };
+    };
+
+    spi_master_sleep: spi_master_sleep {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK,  1, 8)>,
+                    <NRF_PSEL(SPIM_MOSI, 1, 9)>,
+                    <NRF_PSEL(SPIM_MISO, 1, 7)>;
+            low-power-enable;
+        };
+    };
+
+    spi3_default: spi3_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 1, 15)>,
+					<NRF_PSEL(SPIM_MOSI, 1, 13)>,
+					<NRF_PSEL(SPIM_MISO, 1, 14)>;
+		};
+	};
+
+	spi3_sleep: spi3_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 1, 15)>,
+					<NRF_PSEL(SPIM_MOSI, 1, 13)>,
+					<NRF_PSEL(SPIM_MISO, 1, 14)>;
+			low-power-enable;
+		};
+	};
+};
+
+my_spi_master: &spi4 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	pinctrl-0 = <&spi_master_default>;
+	pinctrl-1 = <&spi_master_sleep>;
+	pinctrl-names = "default", "sleep";
+	cs-gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+	reg_my_spi_master:  spi-dev-a@0 {
+		reg = <0>;
+	};
+};
+
+spi_ad8403: &spi3 {
+    compatible = "nordic,nrf-spim";
+    status = "okay";
+    pinctrl-0 = <&spi3_default>;
+    pinctrl-1 = <&spi3_sleep>;
+    pinctrl-names = "default", "sleep";
+    cs-gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;
+	spi_cs_ad8403:  ad8403@0 {
+		reg = <0>;
+	};
+};
+
+&gpio0 {
+    status = "okay";
+};
+
+&gpio1 {
+    status = "okay";
+};
