@@ -138,6 +138,11 @@ Each sample: 4 channels × 3 bytes = 12 bytes (big-endian signed 24-bit)
 
 </div>
 
+## Contributors
+
+- **Wenzheng Wang** — Creator
+- **Prof. Sylvain Feruglio** — Supervisor
+
 ## License
 
 This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.
