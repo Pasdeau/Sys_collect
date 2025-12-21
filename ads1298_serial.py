@@ -1,11 +1,12 @@
 # ============== USER CONFIG ==============
-GAIN = 1.0
-TRANSPORT = "ble"      # "uart" or "ble"
-VIS_LIB = "pg"         # "mpl" or "pg"
-PREVIEW_5COL = True
+GAIN           = 1.0
+TRANSPORT      = "ble"  # "uart" or "ble"
+VIS_LIB        = "pg"    # "mpl" or "pg"
+PREVIEW_5COL   = True
 WINDOW_CH7     = 0.1
-WINDOW_CH8     = 0.05
+WINDOW_CH8     = 0.1
 WINDOW_PREVIEW = 0.05
+SAVE_CSV       = False   # True or False
 # ========================================
 
 import sys, time, struct
@@ -13,6 +14,7 @@ from collections import deque
 from threading import Thread, Event
 from typing import Optional, List
 import numpy as np
+import csv
 
 try:
     import serial
@@ -38,10 +40,10 @@ UART_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 UART_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 BLE_NAME = "ADS1298_Streamer"
 
-# PORT = "/dev/tty.usbmodem21401"
+# PORT = "/dev/tty.usbmodem103"
 PORT = "/dev/tty.usbmodem0010500344123"
 BAUD = 1_000_000
-ADC_SPS = 8000
+ADC_SPS = 2000
 VREF = 4.0
 PRINT_EVERY = 1
 PREVIEW_MAXPTS = 800
@@ -104,12 +106,19 @@ class StreamDecoder:
     def _find_magic_aligned(self) -> int:
         fb = self.frame_bytes
         start = 0
+        first_any = -1  # 记录第一个出现的 magic（不一定对齐）
+
         while True:
             j = self.buf.find(CTRL_MAGIC_BYTES, start)
             if j < 0:
-                return -1
+                # 没找到严格对齐的 magic，如果之前看到过任意位置的 magic，就用它
+                return first_any
+            if first_any < 0:
+                first_any = j
             if (j % fb) == 0:
+                # 优先返回严格对齐的 magic
                 return j
+            # 继续往后找
             start = j + 1
     
     def __init__(self, on_frame, on_sync, on_time, on_phase_update=None, on_phase_value=None):
@@ -273,11 +282,17 @@ class DataModel:
         self.samp_dt = samp_dt
         self.vref = vref
         self.gain = gain
-        self.window_samples_ch8 = max(int(WINDOW_CH8 * self.expected_sps * 1.25), 1000)
-        self.window_samples_ch7 = max(int(WINDOW_CH7 * self.expected_sps / CYCLE_STEPS * 1.25), 200)
+        self.window_samples_ch = [
+            max(int(WINDOW_CH8 * self.expected_sps * 1.25), 1000),  # CH5
+            max(int(WINDOW_CH8 * self.expected_sps * 1.25), 1000),  # CH6
+            max(int(WINDOW_CH7 * self.expected_sps * 1.25), 1000),  # CH7 full
+            max(int(WINDOW_CH8 * self.expected_sps * 1.25), 1000),  # CH8
+        ]
+        self.ch_bufs = [deque(maxlen=n) for n in self.window_samples_ch]
 
+        # 保留 demux 用的 5 个 bucket（针对 CH7）
+        self.window_samples_ch7 = max(int(WINDOW_CH7 * self.expected_sps / CYCLE_STEPS * 1.25), 200)
         self.ch7_buckets = [deque(maxlen=self.window_samples_ch7) for _ in range(CYCLE_STEPS)]
-        self.ch8_buf = deque(maxlen=self.window_samples_ch8)
         
         self.last_rx_ts = 0.0
         self.phase_offset_frames = 0
@@ -287,25 +302,36 @@ class DataModel:
         self.ch8_zero_flags = deque(maxlen=200)
 
     def clear(self):
-        for dq in self.ch7_buckets: dq.clear()
-        self.ch8_buf.clear()
+        for dq in self.ch7_buckets:
+            dq.clear()
+        for dq in self.ch_bufs:
+            dq.clear()
 
     def append_frame(self, i_local: int, ch_counts: List[int]):
-        c7 = ch_counts[0] if len(ch_counts) >= 1 else 0
-        c8 = ch_counts[1] if len(ch_counts) >= 2 else 0
-        v7 = counts_to_volts(c7, self.vref, self.gain)
-        v8 = counts_to_volts(c8, self.vref, self.gain)
+        # ch_counts[0..3] = CH5, CH6, CH7, CH8
+        raw = [ch_counts[i] if i < len(ch_counts) else 0 for i in range(4)]
+        vals = [
+            counts_to_volts(raw[i], self.vref, self.gain) if self.vref is not None else float(raw[i])
+            for i in range(4)
+        ]
         ts = time.time()
 
-        self.ch8_zero_flags.append(int(c8 == 0))
+        # CH7-only 检测仍然用 CH8 是否为 0
+        self.ch8_zero_flags.append(int(raw[3] == 0))
 
+        # 先按 LED phase / STEP_FRAMES 决定 CH7 的 bucket
         if self.demux_fixed and self.current_phase in (0,1,2,3,4):
             bucket = self.current_phase
         else:
             bucket = (((i_local + self.phase_offset_frames) - 1) // STEP_FRAMES) % CYCLE_STEPS
 
-        self.ch7_buckets[bucket].append((i_local, (v7 if self.vref is not None else float(c7)), ts))
-        self.ch8_buf.append((i_local, (v8 if self.vref is not None else float(c8)), ts))
+        # CH7 的 demux 曲线：使用 CH7（index=2）
+        self.ch7_buckets[bucket].append((i_local, vals[2], ts))
+
+        # 4 个通道的连续波形
+        for ch_idx in range(4):
+            self.ch_bufs[ch_idx].append((i_local, vals[ch_idx], ts))
+
         self.last_rx_ts = ts
     
     def is_ch7only(self) -> bool:
@@ -322,9 +348,12 @@ class DataModel:
         xs   = (idxs - idxs[0]) * self.samp_dt
         return xs, ys, ts, idxs
 
-    def get_window_ch8(self):
-        data = list(self.ch8_buf)
-        if not data: return np.array([]), np.array([]), np.array([]), np.array([])
+    def get_window_ch(self, ch_idx: int):
+        if ch_idx < 0 or ch_idx >= len(self.ch_bufs):
+            return np.array([]), np.array([]), np.array([]), np.array([])
+        data = list(self.ch_bufs[ch_idx])
+        if not data:
+            return np.array([]), np.array([]), np.array([]), np.array([])
         idxs = np.array([i for (i, *_rest) in data], dtype=np.int64)
         ys   = np.array([y for (_, y, _ts) in data], dtype=np.float32)
         ts   = np.array([ts for (*_, ts) in data], dtype=np.float64)
@@ -333,16 +362,51 @@ class DataModel:
 
 # -------------- Transport readers ---------------
 def make_decoder(model: DataModel):
+    # ---- CSV 相关状态（闭包变量）----
+    csv_file = None
+    csv_writer = None
+
+    def open_new_csv():
+        nonlocal csv_file, csv_writer
+        if not SAVE_CSV:
+            return  # 开关关闭时，直接什么都不做
+
+        # 如果之前有文件，先关掉
+        if csv_file is not None:
+            try:
+                csv_file.close()
+            except Exception:
+                pass
+
+        ts_str = time.strftime("%Y%m%d_%H%M%S")
+        filename = f"ads_{ts_str}.csv"
+
+        csv_file = open(filename, "w", newline="")
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(["frame_index",
+                            "ch5_counts", "ch6_counts", "ch7_counts", "ch8_counts",
+                            "host_time"])
+        print(f"[CSV] 新建文件: {filename}")
+
     def on_sync(version: int, channels: int):
         model.clear()
         print(f"[SYNC] version={version}, channels={channels}, demux=({CYCLE_STEPS} steps @ {STEP_FRAMES} frames/step)")
+        # 每次开始采数时，新建一个按时间命名的 CSV（只有在 SAVE_CSV=True 时才会真正创建）
+        open_new_csv()
 
     def on_time(uptime_ms: int, frame_count: int, i_local: int, last_local: int, last_remote: int):
         print(f"[TIME] uptime={uptime_ms} ms, remote_frames={frame_count}, local_frames={i_local}")
         model.demux_fixed = model.is_ch7only()
 
     def on_frame(i_local: int, ch_counts: List[int]):
+        nonlocal csv_writer
+        # 先喂给模型（用来画图）
         model.append_frame(i_local, ch_counts)
+
+        # 再写 CSV（如果开启的话）
+        if SAVE_CSV and csv_writer is not None:
+            c = [ch_counts[i] if i < len(ch_counts) else 0 for i in range(4)]
+            csv_writer.writerow([i_local, c[0], c[1], c[2], c[3], time.time()])
 
     def on_phase_update(offset_frames: int):
         model.phase_offset_frames = offset_frames
@@ -423,73 +487,96 @@ class MplFrontend:
     def __init__(self, model: DataModel, preview5: bool = True, title: str = "Viewer"):
         self.model = model
         self.preview5 = preview5
-        self.led_sel = 0
+        self.led_sel = 0      # 当前放大的 CH7 bucket（0..4 -> LED1..4 + DARK）
         self.paused = False
 
-        nrows = 3 if preview5 else 2
-        self.fig = plt.figure(figsize=(12, 7))
-        gs = self.fig.add_gridspec(nrows=nrows, ncols=1 if not preview5 else 5,
-                                   height_ratios=[1, 1] + ([1] if preview5 else []))
+        self.fig = plt.figure(figsize=(14, 6))
 
-        # CH7
-        if preview5:
-            self.ax7 = self.fig.add_subplot(gs[0, :])
-        else:
-            self.ax7 = self.fig.add_subplot(gs[0, 0])
-        self.line7, = self.ax7.plot([], [], lw=1)
-        self.ax7.set_ylabel("CH7 Voltage (V)" if VREF is not None else "CH7 Counts")
-        
-        base_sz = self.ax7.title.get_fontsize() or 12
-        self._ch7_title_size = base_sz * 2
-        self.ax7.set_title(f"CH7 - {STEP_LABELS[self.led_sel]}", fontsize=self._ch7_title_size)
+        # ------- 外层 3×1：上=CH5/6，中=CH7/8，下=预览 -------
+        gs_outer = self.fig.add_gridspec(nrows=3, ncols=1,
+                                         height_ratios=[1, 1, 1 if preview5 else 0])
 
-        # CH8
-        if preview5:
-            self.ax8 = self.fig.add_subplot(gs[1, :])
-        else:
-            self.ax8 = self.fig.add_subplot(gs[1, 0])
-        self.line8, = self.ax8.plot([], [], lw=1)
-        self.ax8.set_ylabel("CH8 Voltage (V)" if VREF is not None else "CH8 Counts")
-        self.ax8.set_xlabel("Time (s)")
+        # 顶部：CH5 & CH6 等宽
+        gs_top = gs_outer[0].subgridspec(1, 2)
+        self.ax5 = self.fig.add_subplot(gs_top[0, 0])
+        self.ax6 = self.fig.add_subplot(gs_top[0, 1])
 
-        # previews
+        # 中部：CH7 (bucket) & CH8 等宽
+        gs_mid = gs_outer[1].subgridspec(1, 2)
+        self.ax7 = self.fig.add_subplot(gs_mid[0, 0])
+        self.ax8 = self.fig.add_subplot(gs_mid[0, 1])
+
+        # 底部：4 个预览（LED1-4），不再画 DARK
         self.prev_axes = []
         self.prev_lines = []
         if preview5:
-            for c in range(5):
-                ax = self.fig.add_subplot(gs[2, c])
-                ln, = ax.plot([], [], lw=0.8)
-                ax.set_title(STEP_LABELS[c], fontsize=22)
+            gs_bot = gs_outer[2].subgridspec(1, 4)
+            for c in range(4):                # 只做 4 列
+                ax = self.fig.add_subplot(gs_bot[0, c])
+                ln, = ax.plot([], [], lw=1.0, color='0.2')
+                ax.set_title(STEP_LABELS[c], fontsize=18)   # STEP_LABELS[0..3] = LED1..4
                 ax.tick_params(labelsize=8)
                 self.prev_axes.append(ax)
                 self.prev_lines.append(ln)
 
-        # Y range
+        # ------- 四个大通道的曲线（CH5/6 也蓝色） -------
+        # CH5 / CH6 / CH8 蓝色，CH7 红色
+        self.line5, = self.ax5.plot([], [], lw=1.5, color='b')
+        self.ax5.set_ylabel("CH5 Voltage (V)" if VREF is not None else "CH5 Counts")
+        self.ax5.set_title("CH5")
+
+        self.line6, = self.ax6.plot([], [], lw=1.5, color='b')
+        self.ax6.set_ylabel("CH6 Voltage (V)" if VREF is not None else "CH6 Counts")
+        self.ax6.set_title("CH6")
+
+        self.line7, = self.ax7.plot([], [], lw=2.0, color='r')
+        self.ax7.set_ylabel("CH7 Voltage (V)" if VREF is not None else "CH7 Counts")
+        base_sz = self.ax7.title.get_fontsize() or 12
+        self._ch7_title_size = base_sz * 2
+        self.ax7.set_title(f"CH7 ({STEP_LABELS[self.led_sel]})",
+                           fontsize=self._ch7_title_size)
+
+        self.line8, = self.ax8.plot([], [], lw=2.0, color='b')
+        self.ax8.set_ylabel("CH8 Voltage (V)" if VREF is not None else "CH8 Counts")
+        self.ax8.set_xlabel("Time (s)")
+        self.ax8.set_title("CH8")
+
+        # ------- Y 轴范围 -------
         if VREF is not None:
             vmax = (VREF / max(GAIN, 1e-12))
-            self.ax7.set_ylim(-vmax * 1.05, +vmax * 1.05)
-            self.ax8.set_ylim(-vmax * 1.05, +vmax * 1.05)
+            for ax in [self.ax5, self.ax6, self.ax7, self.ax8]:
+                ax.set_ylim(-vmax * 1.05, +vmax * 1.05)
             if preview5:
-                for ax in self.prev_axes: ax.set_ylim(-vmax * 1.05, +vmax * 1.05)
+                for ax in self.prev_axes:
+                    ax.set_ylim(-vmax * 1.05, +vmax * 1.05)
         else:
-            self.ax7.autoscale(enable=False, axis="y")
-            self.ax8.autoscale(enable=False, axis="y")
+            for ax in [self.ax5, self.ax6, self.ax7, self.ax8]:
+                ax.autoscale(enable=False, axis="y")
             if preview5:
-                for ax in self.prev_axes: ax.autoscale(enable=False, axis="y")
+                for ax in self.prev_axes:
+                    ax.autoscale(enable=False, axis="y")
 
-        axes_all = [self.ax7, self.ax8] + (self.prev_axes if self.preview5 else [])
+        # 坐标轴刻度字体
+        axes_all = [self.ax5, self.ax6, self.ax7, self.ax8] + (self.prev_axes if self.preview5 else [])
         for ax in axes_all:
-            ax.tick_params(axis='both', labelsize=16)
-    
+            ax.tick_params(axis='both', labelsize=12)
+
+        # 键盘事件
         self.fig.canvas.mpl_connect('key_press_event', self.on_key)
-        self.fig.suptitle(f"{TITLE} [MPL] | CH7={STEP_LABELS[self.led_sel]} | preview={'ON' if preview5 else 'OFF'}")
+        self.fig.suptitle(
+            f"{TITLE} [MPL] | CH7={STEP_LABELS[self.led_sel]} | preview={'ON' if preview5 else 'OFF'}"
+        )
         self.fig.tight_layout(rect=[0, 0, 1, 0.96])
 
+    # ---------- 键盘控制 ----------
     def on_key(self, event):
-        if event.key in ('1','2','3','4','5'):
+        if event.key in ('1', '2', '3', '4', '5'):
             self.led_sel = int(event.key) - 1
-            self.fig.suptitle(f"{TITLE} [MPL] | CH7={STEP_LABELS[self.led_sel]} | preview={'ON' if self.preview5 else 'OFF'}")
-            self.ax7.set_title(f"CH7 - {STEP_LABELS[self.led_sel]}", fontsize=self._ch7_title_size)
+            self.fig.suptitle(
+                f"{TITLE} [MPL] | CH7={STEP_LABELS[self.led_sel]} | preview={'ON' if self.preview5 else 'OFF'}"
+            )
+            self.ax7.set_title(f"CH7 ({STEP_LABELS[self.led_sel]})",
+                               fontsize=self._ch7_title_size)
             self.fig.canvas.draw_idle()
         elif event.key == 'p':
             self.paused = not self.paused
@@ -502,57 +589,91 @@ class MplFrontend:
             self.preview5 = not self.preview5
             print(f"[info] preview5={self.preview5} (restart script to fully re-layout)")
 
+    # ---------- 预览 decimate ----------
     def _decimate(self, xs: np.ndarray, ys: np.ndarray, maxpts: int):
         n = xs.size
-        if n <= maxpts: return xs, ys
+        if n <= maxpts:
+            return xs, ys
         step = max(1, n // maxpts)
         return xs[::step], ys[::step]
 
+    # ---------- 主循环 ----------
     def loop(self):
         last_log = time.time()
         while True:
             if self.paused:
-                plt.pause(0.05); continue
+                plt.pause(0.05)
+                continue
 
             now = time.time()
-            # Idle -> zero lines
+
+            # --- Idle：超时没数据，画零线 ---
             if (now - self.model.last_rx_ts) >= IDLE_TIMEOUT:
-                # CH7
+                N = max(int(WINDOW_CH8 * self.model.expected_sps), 400)
+
+                xs5z = np.linspace(0.0, WINDOW_CH8, N, dtype=float)
+                z = np.zeros(N, dtype=float)
+                self.line5.set_data(xs5z, z)
+                self.ax5.set_xlim(0.0, WINDOW_CH8)
+
+                xs6z = np.linspace(0.0, WINDOW_CH8, N, dtype=float)
+                self.line6.set_data(xs6z, z)
+                self.ax6.set_xlim(0.0, WINDOW_CH8)
+
                 N7 = max(int(WINDOW_CH7 * self.model.expected_sps / CYCLE_STEPS), 400)
                 xs7z = np.linspace(0.0, WINDOW_CH7, N7, dtype=float)
-                z7   = np.zeros(N7, dtype=float)
+                z7 = np.zeros(N7, dtype=float)
                 self.line7.set_data(xs7z, z7)
                 self.ax7.set_xlim(0.0, WINDOW_CH7)
 
-                # CH8
-                N8 = max(int(WINDOW_CH8 * self.model.expected_sps), 400)
-                xs8z = np.linspace(0.0, WINDOW_CH8, N8, dtype=float)
-                z8   = np.zeros(N8, dtype=float)
-                self.line8.set_data(xs8z, z8)
+                xs8z = np.linspace(0.0, WINDOW_CH8, N, dtype=float)
+                self.line8.set_data(xs8z, z)
                 self.ax8.set_xlim(0.0, WINDOW_CH8)
 
-                # 5 windows
                 if self.preview5:
-                    Np  = max(int(WINDOW_PREVIEW * self.model.expected_sps / CYCLE_STEPS), 200)
+                    Np = max(int(WINDOW_PREVIEW * self.model.expected_sps / CYCLE_STEPS), 200)
                     xsp = np.linspace(0.0, WINDOW_PREVIEW, Np, dtype=float)
-                    zp  = np.zeros(Np, dtype=float)
+                    zp = np.zeros(Np, dtype=float)
                     for ax, ln in zip(self.prev_axes, self.prev_lines):
                         ln.set_data(xsp, zp)
                         ax.set_xlim(0.0, WINDOW_PREVIEW)
 
-                self.ax7.relim(); self.ax7.autoscale_view(scalex=False, scaley=True)
-                self.ax8.relim(); self.ax8.autoscale_view(scalex=False, scaley=True)
-                if self.preview5:
-                    for ax in self.prev_axes:
-                        ax.relim(); ax.autoscale_view(scalex=False, scaley=True)
-
                 plt.pause(0.05)
                 continue
 
-            xs7, ys7, ts7, idxs7 = self.model.get_window_bucket(self.led_sel)
-            xs8, ys8, ts8, idxs8 = self.model.get_window_ch8()
+            # --- 正常刷新：取数据 ---
+            xs5, ys5, ts5, idxs5 = self.model.get_window_ch(0)  # CH5
+            xs6, ys6, ts6, idxs6 = self.model.get_window_ch(1)  # CH6
+            xs7, ys7, ts7, idxs7 = self.model.get_window_bucket(self.led_sel)  # CH7 bucket
+            xs8, ys8, ts8, idxs8 = self.model.get_window_ch(3)  # CH8
 
-            # CH7
+            # CH5
+            if xs5.size:
+                if BREAK_ON_GAP and idxs5.size >= 2:
+                    mask = np.diff(idxs5) > 1
+                    if mask.any():
+                        insert_at = np.where(mask)[0] + 1
+                        mid_x = xs5[insert_at - 1] + (xs5[insert_at] - xs5[insert_at - 1]) * 0.5
+                        xs5 = np.insert(xs5, insert_at, mid_x)
+                        ys5 = np.insert(ys5, insert_at, np.nan)
+                self.line5.set_data(xs5, ys5)
+                xmax5 = xs5[-1]
+                self.ax5.set_xlim(max(0.0, xmax5 - WINDOW_CH8), xmax5)
+
+            # CH6
+            if xs6.size:
+                if BREAK_ON_GAP and idxs6.size >= 2:
+                    mask = np.diff(idxs6) > 1
+                    if mask.any():
+                        insert_at = np.where(mask)[0] + 1
+                        mid_x = xs6[insert_at - 1] + (xs6[insert_at] - xs6[insert_at - 1]) * 0.5
+                        xs6 = np.insert(xs6, insert_at, mid_x)
+                        ys6 = np.insert(ys6, insert_at, np.nan)
+                self.line6.set_data(xs6, ys6)
+                xmax6 = xs6[-1]
+                self.ax6.set_xlim(max(0.0, xmax6 - WINDOW_CH8), xmax6)
+
+            # CH7 bucket
             if xs7.size:
                 if BREAK_ON_GAP and idxs7.size >= 2:
                     mask = np.diff(idxs7) > 1
@@ -562,11 +683,10 @@ class MplFrontend:
                         xs7 = np.insert(xs7, insert_at, mid_x)
                         ys7 = np.insert(ys7, insert_at, np.nan)
                 self.line7.set_data(xs7, ys7)
-                
                 xmax7 = xs7[-1]
                 self.ax7.set_xlim(max(0.0, xmax7 - WINDOW_CH7), xmax7)
 
-            # CH8
+            # CH8 full
             if xs8.size:
                 if BREAK_ON_GAP and idxs8.size >= 2:
                     mask = np.diff(idxs8) > 1
@@ -576,12 +696,12 @@ class MplFrontend:
                         xs8 = np.insert(xs8, insert_at, mid_x)
                         ys8 = np.insert(ys8, insert_at, np.nan)
                 self.line8.set_data(xs8, ys8)
-                
                 xmax8 = xs8[-1]
                 self.ax8.set_xlim(max(0.0, xmax8 - WINDOW_CH8), xmax8)
 
+            # 预览：只画 LED1-4 对应的前 4 个 bucket
             if self.preview5:
-                for b in range(5):
+                for b in range(len(self.prev_axes)):    # 现在是 4
                     xsb, ysb, tsb, idxsb = self.model.get_window_bucket(b)
                     if xsb.size:
                         if BREAK_ON_GAP and idxsb.size >= 2:
@@ -593,18 +713,13 @@ class MplFrontend:
                                 ysb = np.insert(ysb, insert_at, np.nan)
                         xsb_d, ysb_d = self._decimate(xsb, ysb, PREVIEW_MAXPTS)
                         self.prev_lines[b].set_data(xsb_d, ysb_d)
-                        
                         xmaxp = xsb[-1]
                         self.prev_axes[b].set_xlim(max(0.0, xmaxp - WINDOW_PREVIEW), xmaxp)
 
-            self.ax7.relim(); self.ax7.autoscale_view(scalex=False, scaley=False)
-            self.ax8.relim(); self.ax8.autoscale_view(scalex=False, scaley=False)
-            if self.preview5:
-                for ax in self.prev_axes:
-                    ax.relim(); ax.autoscale_view(scalex=False, scaley=False)
-
+            # 打印窗口内估算 SPS（基于 CH8）
             if time.time() - last_log >= 1.0 and xs8.size > 1:
-                sps = (xs8.size / (xs8[-1] - xs8[0])) if (xs8[-1] - xs8[0]) > 1e-6 else 0
+                dt = xs8[-1] - xs8[0]
+                sps = (xs8.size / dt) if dt > 1e-6 else 0
                 print(f"[info][MPL] window ~{sps:.0f} fps, CH7={STEP_LABELS[self.led_sel]}")
                 last_log = time.time()
 
@@ -623,64 +738,83 @@ class PgFrontend(QtWidgets.QMainWindow):
         self.win = pg.GraphicsLayoutWidget()
         self.setCentralWidget(self.win)
 
-        # CH7
-        self.p7 = self.win.addPlot(row=0, col=0, colspan=5 if preview5 else 1, title="CH7")
+        # ---------- 四个大通道 ----------
+        # 第一行：CH5, CH6 等宽
+        self.p5 = self.win.addPlot(row=0, col=0, colspan=2, title="CH5")
+        self.p5.showGrid(x=True, y=True)
+        self.p5.setClipToView(True)
+        self.p5.setDownsampling(mode='peak')
+        self.curve5 = self.p5.plot(pen=pg.mkPen('b', width=2))   # 蓝
+
+        self.p6 = self.win.addPlot(row=0, col=2, colspan=2, title="CH6")
+        self.p6.showGrid(x=True, y=True)
+        self.p6.setClipToView(True)
+        self.p6.setDownsampling(mode='peak')
+        self.curve6 = self.p6.plot(pen=pg.mkPen('b', width=2))   # 蓝
+
+        # 第二行：CH7 (bucket), CH8 等宽
+        self.p7 = self.win.addPlot(row=1, col=0, colspan=2, title="CH7")
         self.p7.showGrid(x=True, y=True)
         self.p7.setClipToView(True)
         self.p7.setDownsampling(mode='peak')
-        self.curve7 = self.p7.plot(pen=pg.mkPen('r', width=3))
+        self.curve7 = self.p7.plot(pen=pg.mkPen('r', width=3))   # 红
 
-        # CH8
-        self.p8 = self.win.addPlot(row=1, col=0, colspan=5 if preview5 else 1, title="CH8")
+        self.p8 = self.win.addPlot(row=1, col=2, colspan=2, title="CH8")
         self.p8.showGrid(x=True, y=True)
         self.p8.setClipToView(True)
         self.p8.setDownsampling(mode='peak')
-        self.curve8 = self.p8.plot(pen=pg.mkPen('b', width=3))
+        self.curve8 = self.p8.plot(pen=pg.mkPen('b', width=3))   # 蓝
 
-        # previews
+        # ---------- 预览 4 个 bucket：LED1..LED4 ----------
         self.prev_plots = []
         self.prev_curves = []
         if preview5:
-            for c in range(5):
+            for c in range(4):   # 只做 4 列
                 p = self.win.addPlot(row=2, col=c, title=STEP_LABELS[c])
-                p.setTitle(STEP_LABELS[c], size="22pt")
+                p.setTitle(STEP_LABELS[c], size="18pt")
                 p.showGrid(x=True, y=True)
                 p.setClipToView(True)
                 p.setDownsampling(mode='peak')
                 self.prev_plots.append(p)
-                self.prev_curves.append(p.plot(pen=pg.mkPen('k', width=3)))
+                self.prev_curves.append(p.plot(pen=pg.mkPen('#555555', width=2)))
 
-        # y-range
+        # Y 范围
         if VREF is not None:
             vmax = (VREF / max(GAIN, 1e-12))
-            for p in [self.p7, self.p8] + self.prev_plots:
+            for p in [self.p5, self.p6, self.p7, self.p8] + self.prev_plots:
                 p.setYRange(-vmax * 1.05, +vmax * 1.05)
 
-        # Shortcuts
-        for i in range(5):
-            QtGui.QShortcut(QtGui.QKeySequence(str(i+1)), self, activated=lambda i=i: self.select_bucket(i))
+        # 快捷键
+        for i in range(5):   # 仍然允许按 1..5 选择包括 DARK 的 bucket
+            QtGui.QShortcut(QtGui.QKeySequence(str(i + 1)), self,
+                            activated=lambda i=i: self.select_bucket(i))
         QtGui.QShortcut(QtGui.QKeySequence('P'), self, activated=self.toggle_pause)
         QtGui.QShortcut(QtGui.QKeySequence('S'), self, activated=self.snapshot)
         QtGui.QShortcut(QtGui.QKeySequence('V'), self, activated=self.toggle_preview)
 
-        # Timer
+        # 刷新计时器
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(30)
-        
+
+        # 坐标轴字体
         tick_font = QtGui.QFont()
-        tick_font.setPointSize(16)
-        plots_all = [self.p7, self.p8] + (self.prev_plots if self.preview5 else [])
+        tick_font.setPointSize(14)
+        plots_all = [self.p5, self.p6, self.p7, self.p8] + (self.prev_plots if self.preview5 else [])
         for p in plots_all:
             p.getAxis('bottom').setTickFont(tick_font)
             p.getAxis('left').setTickFont(tick_font)
 
         self.update_titles()
 
+    # ---------- 标题 ----------
     def update_titles(self):
-        self.p7.setTitle(f"CH7 ({STEP_LABELS[self.led_sel]})", size="24pt")
-        self.p8.setTitle("CH8", size="24pt")
+        self.p5.setTitle("CH5", size="20pt")
+        self.p6.setTitle("CH6", size="20pt")
+        self.p7.setTitle(f"CH7 ({STEP_LABELS[self.led_sel]})", size="20pt")
+        self.p8.setTitle("CH8", size="20pt")
 
+    # ---------- 快捷键回调 ----------
     def select_bucket(self, i):
         self.led_sel = i
         self.update_titles()
@@ -691,7 +825,8 @@ class PgFrontend(QtWidgets.QMainWindow):
         print(f"[info][PG] paused={self.paused}")
 
     def snapshot(self):
-        exporter = pg.exporters.ImageExporter(self.win.scene())
+        import pyqtgraph.exporters
+        exporter = pyqtgraph.exporters.ImageExporter(self.win.scene())
         exporter.parameters()['width'] = 1600
         fname = time.strftime("pg_%Y%m%d_%H%M%S.png")
         exporter.export(fname)
@@ -701,45 +836,72 @@ class PgFrontend(QtWidgets.QMainWindow):
         self.preview5 = not self.preview5
         print("[info][PG] Toggling preview at runtime not fully supported (layout fixed at start).")
 
+    # ---------- 刷新 ----------
     def refresh(self):
-        if self.paused: return
+        if self.paused:
+            return
+
         now = time.time()
 
+        # Idle：画零线
         if (now - self.model.last_rx_ts) >= IDLE_TIMEOUT:
-            # Idle -> zero lines
-            xs7 = np.linspace(0.0, WINDOW_CH7,  max(int(WINDOW_CH7  * self.model.expected_sps / CYCLE_STEPS), 400), dtype=float)
-            xs8 = np.linspace(0.0, WINDOW_CH8,  max(int(WINDOW_CH8  * self.model.expected_sps), 400), dtype=float)
-            xsp = np.linspace(0.0, WINDOW_PREVIEW, max(int(WINDOW_PREVIEW * self.model.expected_sps / CYCLE_STEPS), 200), dtype=float)
-            z7 = np.zeros_like(xs7); z8 = np.zeros_like(xs8); zp = np.zeros_like(xsp)
+            xs5 = np.linspace(0.0, WINDOW_CH8, max(int(WINDOW_CH8 * self.model.expected_sps), 400), dtype=float)
+            xs6 = np.linspace(0.0, WINDOW_CH8, max(int(WINDOW_CH8 * self.model.expected_sps), 400), dtype=float)
+            xs7 = np.linspace(0.0, WINDOW_CH7, max(int(WINDOW_CH7 * self.model.expected_sps / CYCLE_STEPS), 400), dtype=float)
+            xs8 = np.linspace(0.0, WINDOW_CH8, max(int(WINDOW_CH8 * self.model.expected_sps), 400), dtype=float)
+            z5 = np.zeros_like(xs5)
+            z6 = np.zeros_like(xs6)
+            z7 = np.zeros_like(xs7)
+            z8 = np.zeros_like(xs8)
 
+            self.curve5.setData(xs5, z5)
+            self.curve6.setData(xs6, z6)
             self.curve7.setData(xs7, z7)
             self.curve8.setData(xs8, z8)
-            if self.preview5:
-                for b in range(5):
-                    self.prev_curves[b].setData(xsp, zp)
 
+            self.p5.setXRange(0.0, WINDOW_CH8, padding=0)
+            self.p6.setXRange(0.0, WINDOW_CH8, padding=0)
             self.p7.setXRange(0.0, WINDOW_CH7, padding=0)
             self.p8.setXRange(0.0, WINDOW_CH8, padding=0)
+
             if self.preview5:
-                for b in range(5):
+                xsp = np.linspace(0.0, WINDOW_PREVIEW,
+                                  max(int(WINDOW_PREVIEW * self.model.expected_sps / CYCLE_STEPS), 200),
+                                  dtype=float)
+                zp = np.zeros_like(xsp)
+                for b in range(len(self.prev_curves)):   # 只 4 个
+                    self.prev_curves[b].setData(xsp, zp)
                     self.prev_plots[b].setXRange(0.0, WINDOW_PREVIEW, padding=0)
             return
 
-        xs7, ys7, ts7, idxs7 = self.model.get_window_bucket(self.led_sel)
-        xs8, ys8, ts8, idxs8 = self.model.get_window_ch8()
+        # 正常刷新
+        xs5, ys5, ts5, idxs5 = self.model.get_window_ch(0)  # CH5
+        xs6, ys6, ts6, idxs6 = self.model.get_window_ch(1)  # CH6
+        xs7, ys7, ts7, idxs7 = self.model.get_window_bucket(self.led_sel)  # CH7 bucket
+        xs8, ys8, ts8, idxs8 = self.model.get_window_ch(3)  # CH8
+
+        if xs5.size:
+            self.curve5.setData(xs5, ys5, connect='finite')
+            xmax5 = xs5[-1]
+            self.p5.setXRange(max(0.0, xmax5 - WINDOW_CH8), xmax5, padding=0)
+
+        if xs6.size:
+            self.curve6.setData(xs6, ys6, connect='finite')
+            xmax6 = xs6[-1]
+            self.p6.setXRange(max(0.0, xmax6 - WINDOW_CH8), xmax6, padding=0)
 
         if xs7.size:
             self.curve7.setData(xs7, ys7, connect='finite')
             xmax7 = xs7[-1]
             self.p7.setXRange(max(0.0, xmax7 - WINDOW_CH7), xmax7, padding=0)
-            
+
         if xs8.size:
             self.curve8.setData(xs8, ys8, connect='finite')
             xmax8 = xs8[-1]
             self.p8.setXRange(max(0.0, xmax8 - WINDOW_CH8), xmax8, padding=0)
 
         if self.preview5:
-            for b in range(5):
+            for b in range(len(self.prev_plots)):   # 只遍历 4 个 LED
                 xsb, ysb, tsb, idxsb = self.model.get_window_bucket(b)
                 if xsb.size:
                     self.prev_curves[b].setData(xsb, ysb, connect='finite')

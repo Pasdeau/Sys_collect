@@ -20,10 +20,11 @@ A real-time multi-wavelength PPG (photoplethysmography) data acquisition system 
 ```
 
 **Key Features:**
-- 8 kSPS, 24-bit resolution (CH7 + CH8)
+- 8 kSPS, 24-bit resolution (4 channels: CH5, CH6, CH7, CH8)
 - 4-LED wavelength cycling (2 DRDY per LED step)
 - BLE 2M PHY or 1 Mbaud UART transport
 - Real-time Python visualization (PyQtGraph / Matplotlib)
+- Optional CSV data logging
 
 ## Hardware Requirements
 
@@ -102,6 +103,7 @@ west flash
    ```python
    TRANSPORT = "ble"   # or "uart"
    VIS_LIB = "pg"      # or "mpl" for matplotlib
+   SAVE_CSV = False    # set True to save data to CSV
    ```
 
 2. **Run**:
@@ -110,15 +112,20 @@ west flash
    ```
 
 3. **Keyboard shortcuts**:
-   - `1-5`: Select LED bucket for CH7 display
+   - `1-5`: Select LED bucket for CH7 display (LED1-4 + DARK)
    - `P`: Pause/resume
    - `S`: Save snapshot
-   - `V`: Toggle 5-channel preview
+   - `V`: Toggle 4-LED preview
+
+4. **Display layout**:
+   - Top row: CH5, CH6 (continuous waveforms)
+   - Middle row: CH7 (LED-demuxed), CH8 (continuous)
+   - Bottom row: 4 preview windows (LED1-4 buckets)
 
 ## Protocol
 
 ### Frame Format
-Each sample: 2 channels × 3 bytes = 6 bytes (big-endian signed 24-bit)
+Each sample: 4 channels × 3 bytes = 12 bytes (big-endian signed 24-bit)
 
 ### Control Packets
 

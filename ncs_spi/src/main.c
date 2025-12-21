@@ -1,5 +1,5 @@
 #ifndef STREAM_TRANSPORT_BLE
-#define STREAM_TRANSPORT_BLE 0 /* 0: UART; 1: BLE */
+#define STREAM_TRANSPORT_BLE 1 /* 0: UART; 1: BLE */
 #endif
 
 #include <zephyr/kernel.h>
@@ -162,9 +162,16 @@ static void drdy_isr(const struct device *port, struct gpio_callback *cb, uint32
     k_sem_give(&drdy_sem);
 }
 
+/* ======== Common streaming constants for UART + BLE ======== */
+#define STREAM_N_CHANNELS           4
+#define STREAM_FRAME_BYTES          (STREAM_N_CHANNELS * 3)
+
 /* ================= SENT ================= */
-typedef struct { int32_t ch7; int32_t ch8; } samp2_t;
-K_MSGQ_DEFINE(tx_q, sizeof(samp2_t), 4096, 4);
+typedef struct {
+    int32_t ch[STREAM_N_CHANNELS];
+} samp_t;
+
+K_MSGQ_DEFINE(tx_q, sizeof(samp_t), 4096, 4);
 static atomic_t g_need_sync = ATOMIC_INIT(0);
 
 /* ================= ADS1298 SPI  ================= */
@@ -248,8 +255,8 @@ static int ads_config_ch(void)
         (uint8_t)(PD_n | SHORTED),               /* CH2 */
         (uint8_t)(PD_n | SHORTED),               /* CH3 */
         (uint8_t)(PD_n | SHORTED),               /* CH4 */
-        (uint8_t)(PD_n | SHORTED),               /* CH5 */
-        (uint8_t)(PD_n | SHORTED),               /* CH6 */
+        (uint8_t)(GAIN_1X | ELECTRODE_INPUT),    /* CH5 */
+        (uint8_t)(GAIN_1X | ELECTRODE_INPUT),    /* CH6 */
         (uint8_t)(GAIN_1X | ELECTRODE_INPUT),    /* CH7 */
         (uint8_t)(GAIN_1X | ELECTRODE_INPUT)     /* CH8 */
     };
@@ -259,7 +266,7 @@ static int ads_config_ch(void)
 static int ads_basic_global_config(void)
 {
     int err;
-    uint8_t cfg1 = SPS_8k; /* HR=1 + DR=010 → 8 kSPS */
+    uint8_t cfg1 = SPS_2k; /* HR=1 + DR=010 → 8 kSPS */
     err = ads_wreg(CONFIG1, &cfg1, 1);
     if (err)
         return err;
@@ -311,25 +318,33 @@ static void ads_capture_thread(void *p1, void *p2, void *p3)
             continue;
         }
 
+        int32_t ch5 = parse24(&frame[3 + 4 * 3]);  /* CH5 */
+        int32_t ch6 = parse24(&frame[3 + 5 * 3]);  /* CH6 */
         int32_t ch7 = parse24(&frame[3 + 6 * 3]);  /* CH7 */
         int32_t ch8 = parse24(&frame[3 + 7 * 3]);  /* CH8 */
 
+        /* CH7-only 模式：继续用“把 CH8 全部置 0”做检测 */
         if (atomic_get(&g_ch7only)) {
             ch8 = 0;
         }
 
-        n++;
-
-        samp2_t s = { ch7, ch8 };
+        samp_t s = {
+            .ch = { ch5, ch6, ch7, ch8 }
+        };
         (void)k_msgq_put(&tx_q, &s, K_NO_WAIT);
     }
 }
 
+/* Same UART & BLE  */
+#define STREAM_TX_BUF_SZ            1024
+#define STREAM_TX_FLUSH_THRESHOLD   512
+#define STREAM_TX_IDLE_FLUSH_MS     2
+
 /* ================= UART ================= */
 #if !STREAM_TRANSPORT_BLE
-#define TX_BUF_SZ 1024
-#define TX_FLUSH_THRESHOLD 256
-#define TX_IDLE_FLUSH_MS 2
+#define TX_BUF_SZ           STREAM_TX_BUF_SZ
+#define TX_FLUSH_THRESHOLD  STREAM_TX_FLUSH_THRESHOLD
+#define TX_IDLE_FLUSH_MS    STREAM_TX_IDLE_FLUSH_MS
 
 static const struct device *uart_dev;
 static uint8_t tx_buf[2][TX_BUF_SZ];
@@ -385,12 +400,12 @@ static inline void uart_emit_ctrl(const struct device *ud,
 
 static inline void uart_emit_sync_pkt(const struct device *ud)
 {
-    uint8_t payload[3] = { PROTO_VERSION, 2 /*channels*/, get_led_phase() };
+    uint8_t payload[3] = { PROTO_VERSION, STREAM_N_CHANNELS, get_led_phase() };
     uart_emit_ctrl(ud, tx_buf, &tx_off, &tx_idx, TX_BUF_SZ,
                    CTRL_TYPE_SYNC, payload, sizeof(payload));
 }
 
-#define UART_FRAME_BYTES  (2 * 3)   /* 2 ch × 3 byte/ch */
+#define UART_FRAME_BYTES STREAM_FRAME_BYTES
 
 static inline void ensure_frame_boundary_uart(const struct device *ud)
 {
@@ -418,7 +433,7 @@ static void uart_tx_thread(void *p1, void *p2, void *p3)
     uint32_t last_hb_ms = k_uptime_get_32();
     uint32_t tx_frame_count = 0;
 
-    samp2_t sample;
+    samp_t sample;
 
     for (;;) {
         if (atomic_cas(&g_need_sync, 1, 0)) {
@@ -428,11 +443,12 @@ static void uart_tx_thread(void *p1, void *p2, void *p3)
         }
 
         if (k_msgq_get(&tx_q, &sample, K_MSEC(TX_IDLE_FLUSH_MS)) == 0) {
-            if (tx_off + 6 > TX_BUF_SZ) {
+            if (tx_off + STREAM_FRAME_BYTES > TX_BUF_SZ) {
                 tx_flush_blocking(ud);
             }
-            append_s24be(tx_buf[tx_idx], &tx_off, TX_BUF_SZ, sample.ch7);
-            append_s24be(tx_buf[tx_idx], &tx_off, TX_BUF_SZ, sample.ch8);
+            for (int i = 0; i < STREAM_N_CHANNELS; ++i) {
+                append_s24be(tx_buf[tx_idx], &tx_off, TX_BUF_SZ, sample.ch[i]);
+            }
 
             tx_frame_count++;
 
@@ -642,22 +658,14 @@ static int ble_start(void)
     return 0;
 }
 
-#define BLE_CHUNK_BUF_SZ  4096
-#define BLE_IDLE_FLUSH_MS 1
-
-#ifndef BLE_FLUSH_PACKETS
-#define BLE_FLUSH_PACKETS 4
-#endif
-
-static inline size_t ble_flush_threshold(void) {
-    size_t thr = ble_payload_max * BLE_FLUSH_PACKETS;
-    if (thr > BLE_CHUNK_BUF_SZ / 2) thr = BLE_CHUNK_BUF_SZ / 2;
-    return thr;
-}
+#define BLE_CHUNK_BUF_SZ   STREAM_TX_BUF_SZ
+#define BLE_IDLE_FLUSH_MS  STREAM_TX_IDLE_FLUSH_MS
 
 static uint8_t tx_buf[2][BLE_CHUNK_BUF_SZ];
 static volatile size_t tx_off = 0;
 static volatile int    tx_idx = 0;
+
+#define BLE_FRAME_BYTES    STREAM_FRAME_BYTES
 
 static void ble_flush_blocking(uint8_t buf[][BLE_CHUNK_BUF_SZ],
                                volatile size_t *p_off,
@@ -721,11 +729,9 @@ static inline void ble_emit_ctrl(uint8_t buf[][BLE_CHUNK_BUF_SZ],
 
 static inline void ble_emit_sync_pkt(void)
 {
-    uint8_t payload[3] = { PROTO_VERSION, 2 /*channels*/, get_led_phase() };
+    uint8_t payload[3] = { PROTO_VERSION, STREAM_N_CHANNELS, get_led_phase() };
     ble_emit_ctrl(tx_buf, &tx_off, &tx_idx, CTRL_TYPE_SYNC, payload, sizeof(payload));
 }
-
-#define BLE_FRAME_BYTES   (2 * 3)   /* 2 ch × 3 byte/ch */
 
 static inline void ensure_frame_boundary_ble(void)
 {
@@ -749,7 +755,7 @@ static void ble_tx_thread(void *p1, void *p2, void *p3)
     uint32_t last_hb_ms = k_uptime_get_32();
     uint32_t tx_frame_count = 0;
 
-    samp2_t sample;
+    samp_t sample;
 
     for (;;) {
         if (atomic_cas(&g_need_sync, 1, 0)) {
@@ -759,11 +765,12 @@ static void ble_tx_thread(void *p1, void *p2, void *p3)
         }
 
         if (k_msgq_get(&tx_q, &sample, K_MSEC(BLE_IDLE_FLUSH_MS)) == 0) {
-            if (tx_off + 6 > BLE_CHUNK_BUF_SZ) {
+            if (tx_off + STREAM_FRAME_BYTES > BLE_CHUNK_BUF_SZ) {
                 ble_flush_blocking(tx_buf, &tx_off, &tx_idx);
             }
-            append_s24be(tx_buf[tx_idx], &tx_off, BLE_CHUNK_BUF_SZ, sample.ch7);
-            append_s24be(tx_buf[tx_idx], &tx_off, BLE_CHUNK_BUF_SZ, sample.ch8);
+            for (int i = 0; i < STREAM_N_CHANNELS; ++i) {
+                append_s24be(tx_buf[tx_idx], &tx_off, BLE_CHUNK_BUF_SZ, sample.ch[i]);
+            }
 
             tx_frame_count++;
 
@@ -785,7 +792,7 @@ static void ble_tx_thread(void *p1, void *p2, void *p3)
             }
 
             last_fill_ms = k_uptime_get_32();
-            if (tx_off >= ble_flush_threshold()) {
+            if (tx_off >= STREAM_TX_FLUSH_THRESHOLD) {
                 ble_flush_blocking(tx_buf, &tx_off, &tx_idx);
             }
 
