@@ -141,8 +141,8 @@ Each sample: 4 channels × 3 bytes = 12 bytes (big-endian signed 24-bit)
 ## Contributors
 
 - **Wenzheng Wang** — Creator
+- **Dr. Julien Denoulet** — Co-supervisor
 - **Prof. Sylvain Feruglio** — Supervisor
-- **Julien Denoulet** — Co-supervisor
 
 ## License
 
