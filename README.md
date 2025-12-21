@@ -27,17 +27,23 @@ A real-time multi-wavelength PPG (photoplethysmography) data acquisition system 
 
 ## Hardware Requirements
 
+<div align="center">
+
 | Component | Description |
-|-----------|-------------|
+|:---------:|:-----------:|
 | nRF5340-DK | Nordic development kit |
 | ADS1298 | TI 8-channel 24-bit ADC |
 | AD8403 | Quad digital potentiometer (LED brightness) |
 | LEDs | 660nm, 735nm, 810nm, 940nm |
 
+</div>
+
 ### Pin Configuration (nRF5340)
 
+<div align="center">
+
 | Signal | Pin | Description |
-|--------|-----|-------------|
+|:------:|:---:|:-----------:|
 | SPI SCK | P1.08 | ADS1298 clock |
 | SPI MOSI | P1.09 | ADS1298 data in |
 | SPI MISO | P1.07 | ADS1298 data out |
@@ -45,6 +51,8 @@ A real-time multi-wavelength PPG (photoplethysmography) data acquisition system 
 | DRDY | P1.10 | Data ready interrupt |
 | PWDN/RESET | P1.00 | Power down / reset |
 | LED0-3 | P0.04-07 | LED control (active low) |
+
+</div>
 
 ## Software Dependencies
 
@@ -77,12 +85,16 @@ west flash
 
 ### Firmware Controls
 
+<div align="center">
+
 | Button | Function |
-|--------|----------|
+|:------:|:--------:|
 | BTN1 | CH7-only mode: cycle through LED1→LED2→LED3→LED4→DARK→STOP |
 | BTN2 | Brightness + (when idle) |
 | BTN3 | Brightness − (when idle) |
 | BTN4 | Toggle 4-LED chase mode streaming |
+
+</div>
 
 ### Python Receiver
 
@@ -109,10 +121,15 @@ west flash
 Each sample: 2 channels × 3 bytes = 6 bytes (big-endian signed 24-bit)
 
 ### Control Packets
+
+<div align="center">
+
 | Magic | Type | Length | Payload |
-|-------|------|--------|---------|
+|:-----:|:----:|:------:|:-------:|
 | `0xA55AF00D` | `0x53` (SYNC) | 3 | version, channels, phase |
 | `0xA55AF00D` | `0x54` (TIME) | 9 | uptime_ms, frame_count, phase |
+
+</div>
 
 ## License
 
