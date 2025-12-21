@@ -1,1 +1,17 @@
 .DS_Store
+
+# Build directories
+build/
+build_ble/
+build_uart/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# IDE
+.vscode/
+
+# Digilent Waveforms
+*.dwf3work
