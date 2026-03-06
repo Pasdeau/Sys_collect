@@ -20,19 +20,19 @@
 	leds {
 		compatible = "gpio-leds";
 
-		ext_0: lambda_660 {
+		ext_0: lambda_770 {
             gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
         };
 
-        ext_1: lambda_735 {
+        ext_1: lambda_810 {
             gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
         };
 
-        ext_2: lambda_810 {
+        ext_2: lambda_850 {
             gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
         };
 
-        ext_3: lambda_940 {
+        ext_3: lambda_950 {
             gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
         };
 	};

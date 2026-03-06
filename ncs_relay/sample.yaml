@@ -1,0 +1,8 @@
+sample:
+  name: BLE relay node
+  description: nRF5340 BLE central that subscribes to the acquisition node and forwards raw bytes to UART.
+tests:
+  sys_collect.ncs_relay.build:
+    build_only: true
+    platform_allow:
+      - nrf5340dk/nrf5340/cpuapp/ns

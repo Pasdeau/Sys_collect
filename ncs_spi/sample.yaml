@@ -1,10 +1,8 @@
 sample:
-  name: Blinky Sample
+  name: ADS1298 acquisition node
+  description: nRF5340 firmware for phase-tagged ADS1298 streaming over BLE NUS or UART.
 tests:
-  sample.basic.blinky:
-    tags: LED gpio
-    filter: dt_enabled_alias_with_parent_compat("led0", "gpio-leds")
-    depends_on: gpio
-    harness: led
-    integration_platforms:
-      - frdm_k64f
+  sys_collect.ncs_spi.build:
+    build_only: true
+    platform_allow:
+      - nrf5340dk/nrf5340/cpuapp/ns

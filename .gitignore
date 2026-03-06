@@ -2,16 +2,20 @@
 
 # Build directories
 build/
+**/build*/
 build_ble/
 build_uart/
 
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .venv/
+*.csv
 
 # IDE
 .vscode/
+.idea/
 
 # Digilent Waveforms
 *.dwf3work

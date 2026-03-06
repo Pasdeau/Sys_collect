@@ -1,0 +1,6 @@
+numpy
+pyserial
+pyqtgraph
+PyQt6
+scipy
+bleak

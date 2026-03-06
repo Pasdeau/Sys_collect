@@ -1,0 +1,20 @@
+/ {
+	chosen {
+		zephyr,console = &uart1;
+		zephyr,shell-uart = &uart1;
+	};
+};
+
+&zephyr_udc0 {
+	status = "okay";
+};
+
+&uart0 {
+	current-speed = <1000000>;
+	status = "okay";
+};
+
+&uart1 {
+	current-speed = <1000000>;
+	status = "okay";
+};
