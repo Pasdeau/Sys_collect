@@ -75,6 +75,8 @@ static struct gpio_dt_spec leds[NUM_LEDS] = {
 static atomic_t g_streaming = ATOMIC_INIT(0);
 static struct k_work stream_on_work;
 static struct k_work stream_off_work;
+static struct k_work remote_btn1_work;
+static struct k_work remote_btn4_work;
 
 /* ================= Devicetree bindings ================= */
 #define MY_SPI_MASTER DT_NODELABEL(my_spi_master)
@@ -186,6 +188,8 @@ static const int ch7_led_seq[6] = {0, 1, 2, 3, -1, -1};
 #define PROTO_VERSION 2
 #define PHASE_NA 0xFF /* CH7-only */
 #define HB_INTERVAL_MS 1000
+#define REMOTE_CMD_BTN1 0x01
+#define REMOTE_CMD_BTN4 0x04
 
 static volatile uint8_t g_phase_sample =
     PHASE_NA; /* phase stamped for the *current* sample */
@@ -649,8 +653,26 @@ static struct bt_gatt_exchange_params g_mtu_params = {
 
 static void nus_rx_cb(struct bt_conn *conn, const uint8_t *data, uint16_t len) {
   ARG_UNUSED(conn);
-  ARG_UNUSED(data);
-  ARG_UNUSED(len);
+
+  if (!data || len == 0) {
+    return;
+  }
+
+  for (uint16_t i = 0; i < len; ++i) {
+    switch (data[i]) {
+    case REMOTE_CMD_BTN1:
+      (void)k_work_submit(&remote_btn1_work);
+      LOG_DBG("Remote CMD 0x%02x -> BTN1", data[i]);
+      break;
+    case REMOTE_CMD_BTN4:
+      (void)k_work_submit(&remote_btn4_work);
+      LOG_DBG("Remote CMD 0x%02x -> BTN4", data[i]);
+      break;
+    default:
+      LOG_WRN("Unknown remote cmd 0x%02x (len=%u)", data[i], len);
+      break;
+    }
+  }
 }
 static struct bt_nus_cb nus_cbs = {
     .received = nus_rx_cb,
@@ -1106,6 +1128,80 @@ static int drdy_irq_enable(bool en) {
       gpio1, ADS_PIN_DRDY, en ? GPIO_INT_EDGE_FALLING : GPIO_INT_DISABLE);
 }
 
+static void handle_btn4_action(void) {
+  bool going_active = !atomic_get(&g_streaming);
+
+  if (going_active) {
+    /* BTN4 mode: LED chase streaming */
+    atomic_set(&g_ch7only, 0);
+    drdy_div = 0;
+    chase_pos = 0;
+    chase_running = true;
+    current_led = chase_seq[chase_pos];
+    turn_on_led_isr(current_led);
+
+    k_msgq_purge(&tx_q);
+    k_work_submit(&stream_on_work);
+    LOG_DBG("STREAM ON");
+  } else {
+    chase_running = false;
+    current_led = -1;
+    turn_on_led_isr(current_led);
+    ppk_gpio_set(PPK_PIN_LED_STEP_PULSE, 0);
+
+    k_msgq_purge(&tx_q);
+    k_work_submit(&stream_off_work);
+    atomic_set(&g_ch7only, 0);
+    LOG_DBG("STREAM OFF");
+  }
+}
+
+static void handle_btn1_action(void) {
+  if (chase_running) {
+    return;
+  }
+
+  if (!atomic_get(&g_ch7only) && !atomic_get(&g_streaming)) {
+    ch7_seq_pos = 0;
+    atomic_set(&g_ch7only, 1);
+
+    current_led = ch7_led_seq[ch7_seq_pos];
+    turn_on_led(current_led);
+    ppk_gpio_toggle(PPK_PIN_LED_STEP_PULSE);
+    k_msgq_purge(&tx_q);
+    k_work_submit(&stream_on_work);
+    LOG_DBG("CH7-only START (LED1)");
+  } else if (atomic_get(&g_ch7only)) {
+    ch7_seq_pos++;
+    if (ch7_seq_pos <= 4) {
+      current_led = ch7_led_seq[ch7_seq_pos];
+      turn_on_led(current_led);
+      ppk_gpio_toggle(PPK_PIN_LED_STEP_PULSE);
+      atomic_set(&g_need_sync, 1);
+      LOG_DBG("CH7-only LED step -> %d (SYNC triggered)", current_led);
+    } else {
+      current_led = -1;
+      turn_on_led(current_led);
+      ppk_gpio_set(PPK_PIN_LED_STEP_PULSE, 0);
+
+      k_msgq_purge(&tx_q);
+      k_work_submit(&stream_off_work);
+      atomic_set(&g_ch7only, 0);
+      LOG_DBG("CH7-only STOP");
+    }
+  }
+}
+
+static void remote_btn1_work_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  handle_btn1_action();
+}
+
+static void remote_btn4_work_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  handle_btn4_action();
+}
+
 static void button_pressed(const struct device *dev, struct gpio_callback *cb,
                            uint32_t pins) {
   uint32_t now = k_uptime_get_32();
@@ -1114,71 +1210,13 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb,
   last_press_time = now;
 
   if (pins & BIT(buttons[3].spec.pin)) {
-    bool going_active = !atomic_get(&g_streaming);
-
-    if (going_active) {
-      /* BTN4 MODE, START */
-      atomic_set(&g_ch7only, 0);
-      drdy_div = 0;
-      chase_pos = 0;
-      chase_running = true;
-      current_led = chase_seq[chase_pos];
-      turn_on_led_isr(current_led);
-
-      k_msgq_purge(&tx_q);
-      k_work_submit(&stream_on_work);
-      LOG_DBG("STREAM ON");
-
-    } else {
-      chase_running = false;
-      current_led = -1;
-      turn_on_led_isr(current_led);
-      ppk_gpio_set(PPK_PIN_LED_STEP_PULSE, 0);
-
-      k_msgq_purge(&tx_q);
-      k_work_submit(&stream_off_work);
-      atomic_set(&g_ch7only, 0);
-      LOG_DBG("STREAM OFF");
-    }
+    handle_btn4_action();
     return;
   }
 
   /* —— CH7-only —— */
   if (pins & BIT(buttons[0].spec.pin)) {
-    if (chase_running) {
-      return;
-    }
-
-    if (!atomic_get(&g_ch7only) && !atomic_get(&g_streaming)) {
-      ch7_seq_pos = 0;
-      atomic_set(&g_ch7only, 1);
-
-      current_led = ch7_led_seq[ch7_seq_pos]; // = LED1
-      turn_on_led(current_led);
-      ppk_gpio_toggle(PPK_PIN_LED_STEP_PULSE); /* Toggle on BTN1 press */
-      k_msgq_purge(&tx_q);
-      k_work_submit(&stream_on_work); // -> RDATAC+START
-      LOG_DBG("CH7-only START (LED1)");
-
-    } else if (atomic_get(&g_ch7only)) {
-      ch7_seq_pos++;
-      if (ch7_seq_pos <= 4) {
-        current_led = ch7_led_seq[ch7_seq_pos]; // LED2/3/4/dark
-        turn_on_led(current_led);
-        ppk_gpio_toggle(PPK_PIN_LED_STEP_PULSE); /* Toggle on BTN1 press */
-        atomic_set(&g_need_sync, 1); // Immediate SYNC for fast phase update
-        LOG_DBG("CH7-only LED step -> %d (SYNC triggered)", current_led);
-      } else {
-        current_led = -1;
-        turn_on_led(current_led);
-        ppk_gpio_set(PPK_PIN_LED_STEP_PULSE, 0); /* Reset to 0 on stop */
-
-        k_msgq_purge(&tx_q);
-        k_work_submit(&stream_off_work); // -> SDATAC+STOP
-        atomic_set(&g_ch7only, 0);
-        LOG_DBG("CH7-only STOP");
-      }
-    }
+    handle_btn1_action();
     return;
   }
 
@@ -1274,6 +1312,8 @@ static int config_led_system(void) {
                         brightness_preview_off_handler);
   k_work_init(&stream_on_work, stream_on_work_handler);
   k_work_init(&stream_off_work, stream_off_work_handler);
+  k_work_init(&remote_btn1_work, remote_btn1_work_handler);
+  k_work_init(&remote_btn4_work, remote_btn4_work_handler);
 
   spi_init();
   shdn_init();

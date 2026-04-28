@@ -76,9 +76,13 @@ static const struct gpio_dt_spec led2 = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
 
 static const struct gpio_dt_spec btn1 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 static const struct gpio_dt_spec btn2 = GPIO_DT_SPEC_GET(DT_ALIAS(sw1), gpios);
+static const struct gpio_dt_spec btn3 = GPIO_DT_SPEC_GET(DT_ALIAS(sw2), gpios);
+static const struct gpio_dt_spec btn4 = GPIO_DT_SPEC_GET(DT_ALIAS(sw3), gpios);
 
 static struct gpio_callback btn1_cb;
 static struct gpio_callback btn2_cb;
+static struct gpio_callback btn3_cb;
+static struct gpio_callback btn4_cb;
 
 #define BTN_DEBOUNCE_MS 200
 static uint32_t g_btn_last_ms;
@@ -93,6 +97,8 @@ static const struct device *uart_dev;
 /* ===================== BLE Objects ===================== */
 static struct k_work scan_work;
 static struct k_work disconnect_work;
+static struct k_work btn3_work;
+static struct k_work btn4_work;
 
 static struct bt_conn *default_conn;
 static struct bt_nus_client nus_client;
@@ -598,6 +604,36 @@ static void disconnect_work_handler(struct k_work *item) {
   }
 }
 
+static void btn3_work_handler(struct k_work *item) {
+  ARG_UNUSED(item);
+  if (atomic_get(&g_state) == ST_READY) {
+    uint8_t data[1] = {0x01};
+    int err = bt_nus_client_send(&nus_client, data, sizeof(data));
+    if (err) {
+      LOG_WRN("Failed to send BTN3 command over NUS (err %d)", err);
+    } else {
+      LOG_INF("BTN3 -> Sent 0x01 (Acq Node BTN1 Phase)");
+    }
+  } else {
+    LOG_INF("BTN3 ignored (not in ST_READY)");
+  }
+}
+
+static void btn4_work_handler(struct k_work *item) {
+  ARG_UNUSED(item);
+  if (atomic_get(&g_state) == ST_READY) {
+    uint8_t data[1] = {0x04};
+    int err = bt_nus_client_send(&nus_client, data, sizeof(data));
+    if (err) {
+      LOG_WRN("Failed to send BTN4 command over NUS (err %d)", err);
+    } else {
+      LOG_INF("BTN4 -> Sent 0x04 (Acq Node BTN4 Stream)");
+    }
+  } else {
+    LOG_INF("BTN4 ignored (not in ST_READY)");
+  }
+}
+
 /* ===================== Buttons ===================== */
 static void btn1_pressed_isr(const struct device *dev, struct gpio_callback *cb,
                              uint32_t pins) {
@@ -634,8 +670,37 @@ static void btn2_pressed_isr(const struct device *dev, struct gpio_callback *cb,
   (void)k_work_submit(&disconnect_work);
 }
 
+static void btn3_pressed_isr(const struct device *dev, struct gpio_callback *cb,
+                             uint32_t pins) {
+  ARG_UNUSED(dev);
+  ARG_UNUSED(cb);
+  ARG_UNUSED(pins);
+
+  uint32_t now = k_uptime_get_32();
+  if (now - g_btn_last_ms < BTN_DEBOUNCE_MS)
+    return;
+  g_btn_last_ms = now;
+
+  (void)k_work_submit(&btn3_work);
+}
+
+static void btn4_pressed_isr(const struct device *dev, struct gpio_callback *cb,
+                             uint32_t pins) {
+  ARG_UNUSED(dev);
+  ARG_UNUSED(cb);
+  ARG_UNUSED(pins);
+
+  uint32_t now = k_uptime_get_32();
+  if (now - g_btn_last_ms < BTN_DEBOUNCE_MS)
+    return;
+  g_btn_last_ms = now;
+
+  (void)k_work_submit(&btn4_work);
+}
+
 static void button_init(void) {
-  if (!device_is_ready(btn1.port) || !device_is_ready(btn2.port)) {
+  if (!device_is_ready(btn1.port) || !device_is_ready(btn2.port) ||
+      !device_is_ready(btn3.port) || !device_is_ready(btn4.port)) {
     LOG_WRN("Buttons gpio not ready");
     return;
   }
@@ -667,7 +732,34 @@ static void button_init(void) {
   gpio_init_callback(&btn2_cb, btn2_pressed_isr, BIT(btn2.pin));
   gpio_add_callback(btn2.port, &btn2_cb);
 
-  LOG_INF("Buttons: BTN1=start scan/connect, BTN2=disconnect/stop scan");
+  err = gpio_pin_configure_dt(&btn3, GPIO_INPUT);
+  if (err) {
+    LOG_WRN("BTN3 configure failed: %d", err);
+    return;
+  }
+  err = gpio_pin_interrupt_configure_dt(&btn3, GPIO_INT_EDGE_TO_ACTIVE);
+  if (err) {
+    LOG_WRN("BTN3 interrupt cfg failed: %d", err);
+    return;
+  }
+  gpio_init_callback(&btn3_cb, btn3_pressed_isr, BIT(btn3.pin));
+  gpio_add_callback(btn3.port, &btn3_cb);
+
+  err = gpio_pin_configure_dt(&btn4, GPIO_INPUT);
+  if (err) {
+    LOG_WRN("BTN4 configure failed: %d", err);
+    return;
+  }
+  err = gpio_pin_interrupt_configure_dt(&btn4, GPIO_INT_EDGE_TO_ACTIVE);
+  if (err) {
+    LOG_WRN("BTN4 interrupt cfg failed: %d", err);
+    return;
+  }
+  gpio_init_callback(&btn4_cb, btn4_pressed_isr, BIT(btn4.pin));
+  gpio_add_callback(btn4.port, &btn4_cb);
+
+  LOG_INF("Buttons: BTN1=start scan/connect, BTN2=disconnect/stop scan, "
+          "BTN3=Acq Phase, BTN4=Acq Stream");
 }
 
 /* ===================== LEDs Init ===================== */
@@ -716,8 +808,10 @@ static void status_timer_handler(struct k_timer *t) {
   }
 }
 
-/* ===================== Main ===================== */
 int main(void) {
+  k_work_init(&btn3_work, btn3_work_handler);
+  k_work_init(&btn4_work, btn4_work_handler);
+
   int err;
 
   /* Initialize UART for host communication */
